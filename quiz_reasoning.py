@@ -111,7 +111,15 @@ def evaluate_reasoning_evidence(question, material):
         reasons.append("missing_reasoning_derivation")
     elif derivation in unique_quotes:
         reasons.append("derivation_only_repeats_premise")
-    if _text(reasoning.get("conclusion")) != _text(options[index]):
+    if "conclusion_index" in reasoning:
+        conclusion_index = reasoning["conclusion_index"]
+        if (type(conclusion_index) is not int or not 0 <= conclusion_index < len(options)
+                or conclusion_index != index):
+            reasons.append("reasoning_answer_mismatch")
+        # Legacy text, if supplied, must not contradict the selected answer.
+        if "conclusion" in reasoning and _text(reasoning["conclusion"]) != _text(options[index]):
+            reasons.append("reasoning_answer_mismatch")
+    elif _text(reasoning.get("conclusion")) != _text(options[index]):
         reasons.append("reasoning_answer_mismatch")
     if not _text(question.get("explanation")):
         reasons.append("missing_reasoning_explanation")
@@ -192,7 +200,7 @@ def reasoning_response_format():
         'reasoning': obj({
             'operation': {'type': 'string', 'enum': sorted(OPERATIONS | {'recall'})},
             'premises': {'type': 'array', 'items': obj({'evidence_id': string})},
-            'derivation': string, 'conclusion': string})})
+            'derivation': string, 'conclusion_index': {'type': 'integer', 'enum': [0, 1, 2, 3, 4]}})})
     return {'type': 'json_schema', 'json_schema': {
         'name': 'reasoning_questions', 'strict': True,
         'schema': obj({'questions': {'type': 'array', 'items': question}})}}
@@ -206,8 +214,10 @@ Select at least two distinct passages from EVIDENCE CATALOG by evidence_id.
 Do not copy, rewrite or invent quotes or source IDs. The server resolves IDs.
 Use two premises that together support an inference, not two repetitions of a fact.
 A passage ID establishes provenance only, not correctness of an inference.
-The derivation must explain how the premises justify the answer; conclusion must
-exactly equal the correct option. A recalled statement is operation recall.
+The derivation must explain how the premises justify the answer. Set
+conclusion_index to the zero-based index (0-4) of that option, equal to correct.
+Do not repeat or paraphrase the option in a conclusion field.
+A recalled statement is operation recall.
 Do not label recall as reasoning. Return questions: [] if evidence is insufficient.
 EVIDENCE CATALOG:
 ''' + json.dumps(catalog, ensure_ascii=False)

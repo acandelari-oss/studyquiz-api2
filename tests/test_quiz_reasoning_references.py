@@ -8,7 +8,7 @@ class ReferenceTests(unittest.TestCase):
         self.q = {'question': 'Can B perform A?', 'options': ['No', 'Yes', 'Always', 'Sometimes', 'Unknown'], 'correct': 0,
                   'explanation': 'B lacks the required component.', 'reasoning': {'operation': 'application',
                   'premises': [{'evidence_id': 'E1'}, {'evidence_id': 'E2'}],
-                  'derivation': 'The requirement excludes B.', 'conclusion': 'No'}}
+                  'derivation': 'The requirement excludes B.', 'conclusion_index': 0}}
 
     def test_server_expands_exact_sources_without_mutating_response(self):
         q = resolve_evidence_references(self.q, self.catalog)
@@ -35,3 +35,29 @@ class ReferenceTests(unittest.TestCase):
         premise = q['properties']['reasoning']['properties']['premises']['items']
         self.assertEqual(premise['required'], ['evidence_id'])
         self.assertFalse(premise['additionalProperties'])
+
+    def test_index_contract_avoids_rewriting_selected_option(self):
+        for answer in ('Proteggere l’integrità delle indagini',
+                       'Per rispettare i termini per la conclusione delle indagini preliminari.',
+                       'Stabilisce procedure più rigorose per limitare l’arbitrarietà del Pubblico Ministero'):
+            self.q['options'][0] = answer
+            q = resolve_evidence_references(self.q, self.catalog)
+            self.assertTrue(evaluate_reasoning_evidence(q, self.material)['valid'])
+            self.assertEqual(q['options'][0], answer)
+
+    def test_wrong_or_invalid_index_is_rejected(self):
+        for index in (1, -1, 5, True, '0', None, 0.0):
+            self.q['reasoning']['conclusion_index'] = index
+            q = resolve_evidence_references(self.q, self.catalog)
+            self.assertIn('reasoning_answer_mismatch', evaluate_reasoning_evidence(q, self.material)['reasons'])
+
+    def test_schema_uses_index_and_no_duplicate_answer_text(self):
+        r = reasoning_response_format()['json_schema']['schema']['properties']['questions']['items']['properties']['reasoning']
+        self.assertIn('conclusion_index', r['required'])
+        self.assertNotIn('conclusion', r['properties'])
+        self.assertEqual(r['properties']['conclusion_index']['enum'], [0, 1, 2, 3, 4])
+
+    def test_missing_conclusion_is_not_inferred_from_correct(self):
+        del self.q['reasoning']['conclusion_index']
+        q = resolve_evidence_references(self.q, self.catalog)
+        self.assertIn('reasoning_answer_mismatch', evaluate_reasoning_evidence(q, self.material)['reasons'])
