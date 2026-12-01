@@ -1,3 +1,5 @@
+from ingestion_embeddings import embedding_batches, ordered_embeddings
+from quiz_persistence import insert_quiz_questions
 from ingestion_text_safety import sanitize_acquired_text, safe_ingestion_row
 from quiz_reasoning import (evaluate_reasoning_evidence, reasoning_evidence_instructions,
     evidence_catalog, resolve_evidence_references, reasoning_response_format, reference_evidence_instructions)
@@ -38,7 +40,7 @@ from sqlalchemy import text as sql_text
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from database_engine import create_database_engine
-from quiz_options import shuffle_question_options
+from quiz_options import shuffle_question_options, resolve_correct_answer
 from openai import OpenAI
 from dotenv import load_dotenv
 from pypdf import PdfReader
@@ -9663,97 +9665,50 @@ async def ingest_stream(
 
                     yield f"{len(chunks)} chunks created\n"
 
-                    for i, chunk in enumerate(chunks):
-                        yield f"Embedding chunk {i+1}/{len(chunks)}\n"
-                        chunk_role = classified_chunks[i][1] or classify_chunk_role(
-                            chunk,
-                            page_number=page_number,
-                            doc_title=doc.title,
-                        )
-                        project_chunk_roles.append(chunk_role)
-                        if chunk_role != 'teaching' or len(chunk) <= 100:
-                            code = ('exercise_exclusion' if chunk_role == 'exercise' else
-                                    'classification_exclusion' if chunk_role != 'teaching' else 'short_text_activity_limit')
-                            limitation = {"reason": code, "unit": page_number}
-                            if limitation not in acquisition_report['limitations']:
-                                acquisition_report['limitations'].append(limitation)
-                            acquisition_report['status'] = 'completed_with_warnings'
-
+                    for batch_start, embedding_inputs in embedding_batches(chunks):
+                        yield f"Embedding chunks {batch_start + 1}-{batch_start + len(embedding_inputs)}/{len(chunks)}\n"
                         pipeline_log.start(
-                            "EMBEDDING GENERATION",
-                            filename=doc.title,
-                            page=page_number,
-                            block=block_number,
-                            chunk_index=i + 1,
-                            chunks_on_page=len(chunks),
-                            batch="single-chunk",
+                            "EMBEDDING GENERATION", filename=doc.title,
+                            page=page_number, block=block_number,
+                            batch_size=len(embedding_inputs), batch="bounded-chunks",
                         )
-                        embedding_model = "text-embedding-3-small"
-                        print(
-                            "OPENAI EMBEDDING REQUEST DIAGNOSTICS",
-                            {
-                                "pid": os.getpid(),
-                                "project_id": project_id,
-                                "filename": doc.title,
-                                "page": page_number,
-                                "block": block_number,
-                                "chunk_index": i + 1,
-                                "chunks_on_page": len(chunks),
-                                "model": embedding_model,
-                                "api_key": _mask_secret(OPENAI_API_KEY),
-                                "api_key_length": len(OPENAI_API_KEY or ""),
-                                "openai_project": OPENAI_PROJECT_ID or None,
-                                "openai_organization": OPENAI_ORGANIZATION or None,
-                                "source": "main.py:embedding_generation:ingest_stream",
-                            }
+                        response = cost.call(
+                            client.embeddings.create, cost_feature="ingestion",
+                            cost_suboperation="chunk_embedding",
+                            model="text-embedding-3-small", input=embedding_inputs,
                         )
-                        try:
-                            emb = cost.call(client.embeddings.create, cost_feature="ingestion", cost_suboperation="chunk_embedding",
-                                model=embedding_model,
-                                input=chunk
-                            )
-                        except Exception as embedding_error:
-                            print(
-                                "OPENAI EMBEDDING ERROR DIAGNOSTICS",
-                                {
-                                    "pid": os.getpid(),
-                                    "project_id": project_id,
-                                    "filename": doc.title,
-                                    "page": page_number,
-                                    "block": block_number,
-                                    "chunk_index": i + 1,
-                                    "chunks_on_page": len(chunks),
-                                    "model": embedding_model,
-                                    "api_key": _mask_secret(OPENAI_API_KEY),
-                                    "api_key_length": len(OPENAI_API_KEY or ""),
-                                    "openai_project": OPENAI_PROJECT_ID or None,
-                                    "openai_organization": OPENAI_ORGANIZATION or None,
-                                    "exception_type": embedding_error.__class__.__name__,
-                                    "exception_message": str(embedding_error),
-                                    "source": "main.py:client.embeddings.create inside ingest_stream",
-                                    "traceback": traceback.format_exc(),
-                                }
-                            )
-                            raise
                         total_embedding_calls += 1
                         document_embedding_calls += 1
-                        pipeline_log.end(
-                            "EMBEDDING GENERATION",
-                            embeddings_created=1,
-                        )
+                        vectors = ordered_embeddings(response, len(embedding_inputs))
+                        pipeline_log.end("EMBEDDING GENERATION",
+                                         embeddings_created=len(embedding_inputs))
+                        for offset, (chunk, embedding) in enumerate(zip(embedding_inputs, vectors)):
+                            i = batch_start + offset
+                            chunk_role = classified_chunks[i][1] or classify_chunk_role(
+                                chunk,
+                                page_number=page_number,
+                                doc_title=doc.title,
+                            )
+                            project_chunk_roles.append(chunk_role)
+                            if chunk_role != 'teaching' or len(chunk) <= 100:
+                                code = ('exercise_exclusion' if chunk_role == 'exercise' else
+                                        'classification_exclusion' if chunk_role != 'teaching' else 'short_text_activity_limit')
+                                limitation = {"reason": code, "unit": page_number}
+                                if limitation not in acquisition_report['limitations']:
+                                    acquisition_report['limitations'].append(limitation)
+                                acquisition_report['status'] = 'completed_with_warnings'
 
-                        embedding = emb.data[0].embedding
-                        embedding_str = "[" + ",".join(map(str, embedding)) + "]"
+                            embedding_str = "[" + ",".join(map(str, embedding)) + "]"
 
-                        staged_chunks.write(json.dumps({
-                            "project_id": project_id, "document_id": document_id,
-                            "doc_title": doc.title, "chunk_text": chunk,
-                            "embedding": embedding_str, "page": page_number,
-                            "topic": None, "section": section_title, "chunk_role": chunk_role,
-                            **({"structural_provenance": json.dumps(aligned_provenance[block_index][i])
-                                if alignment_unchanged and block_index < len(aligned_provenance) and i < len(aligned_provenance[block_index])
-                                else None} if chapter_columns_available else {}),
-                        }) + "\n")
+                            staged_chunks.write(json.dumps({
+                                "project_id": project_id, "document_id": document_id,
+                                "doc_title": doc.title, "chunk_text": chunk,
+                                "embedding": embedding_str, "page": page_number,
+                                "topic": None, "section": section_title, "chunk_role": chunk_role,
+                                **({"structural_provenance": json.dumps(aligned_provenance[block_index][i])
+                                    if alignment_unchanged and block_index < len(aligned_provenance) and i < len(aligned_provenance[block_index])
+                                    else None} if chapter_columns_available else {}),
+                            }) + "\n")
 
                     total_pages_processed += 1
                     print(
@@ -9890,7 +9845,8 @@ async def ingest_stream(
                     if total_chunks_created
                     else 0
                 ),
-                embeddings_created=total_embedding_calls,
+                embeddings_created=total_chunks_created,
+                embedding_calls=total_embedding_calls,
             )
             _UPLOAD_DIAGNOSTIC_SUMMARIES[project_id] = {
                 "upload": pipeline_log.snapshot(
@@ -9905,7 +9861,8 @@ async def ingest_stream(
                         if total_chunks_created
                         else 0
                     ),
-                    embeddings_created=total_embedding_calls,
+                    embeddings_created=total_chunks_created,
+                    embedding_calls=total_embedding_calls,
                 )
             }
 
@@ -11263,6 +11220,12 @@ async def generate_quiz(
             question.get("explanation")
         )
 
+        try:
+            question["correct_answer"] = resolve_correct_answer(question)
+        except ValueError as answer_error:
+            question_rejections[id(question)] = [str(answer_error)]
+            return False
+
         if (req.difficulty or "").strip().lower() == "hard":
             hard_evaluation = evaluate_hard_question_reasoning(
                 question
@@ -12039,6 +12002,18 @@ async def generate_quiz(
 
                 For each question, include "source_chunk_ids" containing the
                 chunk IDs that support the stem and correct answer.
+
+                Every question object MUST also include a non-empty
+                "explanation" string in the same JSON response. This is the
+                feedback shown AFTER the student answers, not an additional
+                reasoning task for the student.
+                Briefly explain why the correct option is correct, using only
+                the supporting material and the requested language. For a
+                direct knowledge question, a concise factual explanation is
+                sufficient. Preserve the requested question style and difficulty;
+                do not add a scenario or require extra inference just to provide
+                this feedback. Keep any existing hard-difficulty explanation
+                requirements when applicable.
 
                 Before returning, verify that "correct" or "correct_answer"
                 points to the option justified by the explanation.
@@ -12932,106 +12907,13 @@ async def generate_quiz(
     log_quiz_phase("final_validation")
     db_save = SessionLocal()
     try:
-        print("🔥 STO PER FARE INSERT QUIZ")
-        print("💾 SAVING")
-        print(json.dumps(q, indent=2))
-        # ✅ INSERT QUIZ (UNA SOLA VOLTA)
-        db_save.execute(
-            text("""
-                insert into quizzes (id, project_id, user_id, created_at, num_questions, difficulty,question_style)
-                values (:id, :project_id, :user_id, now(), :num_questions, :difficulty, :question_style)
-            """),
-            {
-                "id": quiz_id,
-                "project_id": project_id,
-                "user_id": user_id,
-                "num_questions": req.num_questions,
-                "difficulty": req.difficulty or "medium",
-                "question_style": req.question_style or "balanced"
-            }
-        )
-
-        print("🔥 INSERT QUIZ ESEGUITO")
-
-        # ✅ ORA SALVI LE DOMANDE (CORRETTO)
-        print("🔥 INIZIO SALVATAGGIO DOMANDE")
+        preparation_started = time.monotonic()
         # FINAL NORMALIZATION 😄
 
         for q in all_questions:
 
-            if (
-                "correct_answer" not in q
-                or q.get("correct_answer") is None
-            ):
-
-                if "correct" in q:
-                    q["correct_answer"] = q["correct"]
-
-                elif "answer" in q:
-                    q["correct_answer"] = q["answer"]
-
-                else:
-                    print("❌ MISSING CORRECT ANSWER:", q)
-                    raise ValueError(
-                        "Accepted quiz question is missing a correct answer"
-                    )
-
-            # NORMALIZE correct_answer TO INTEGER INDEX
-            if isinstance(q["correct_answer"], str):
-
-                answer_text = q["correct_answer"].strip()
-
-                print("🔍 MATCHING ANSWER TEXT:")
-                print(answer_text)
-
-                matched_index = None
-
-                for idx, option in enumerate(q.get("options", [])):
-
-                    clean_option = str(option).strip()
-
-                    print(f"   OPTION {idx}: {clean_option}")
-
-                    if clean_option == answer_text:
-
-                        matched_index = idx
-
-                        print("✅ EXACT MATCH:", idx)
-
-                        break
-
-                    if clean_option.startswith(answer_text):
-
-                        matched_index = idx
-
-                        print("✅ OPTION STARTSWITH ANSWER:", idx)
-
-                        break
-
-                    if answer_text.startswith(clean_option):
-
-                        matched_index = idx
-
-                        print("✅ ANSWER STARTSWITH OPTION:", idx)
-
-                        break
-
-                if matched_index is not None:
-
-                    print("🎯 FINAL MATCHED INDEX:", matched_index)
-
-                    q["correct_answer"] = matched_index
-
-                else:
-
-                    print("❌ NO MATCH FOUND")
-                    print("ANSWER:", answer_text)
-                    print("OPTIONS:", q.get("options"))
-
-                    q["correct_answer"] = 0
-
-            else:
-                q["correct_answer"] = int(q["correct_answer"])
+            # Defense in depth: fail atomically if a previously accepted key changed.
+            q["correct_answer"] = resolve_correct_answer(q)
             # 🔥 EXPLANATION FALLBACK
 
             if not str(q.get("explanation") or "").strip():
@@ -13063,8 +12945,6 @@ async def generate_quiz(
                 len(q.get("explanation", ""))
             )
 
-        saved_question_count = 0
-
         for i, q in enumerate(all_questions):
             if not q.get("question"):
                 raise ValueError(
@@ -13081,68 +12961,29 @@ async def generate_quiz(
                     "Accepted quiz question is missing answer options"
                 )
             shuffle_question_options(q)
-            print("🔑 KEYS:", list(q.keys()))
-            print("💾 SAVING QUESTION")
-            print("QUESTION:", q["question"])
-            print("CORRECT_ANSWER SAVED:", q.get("correct_answer"))
-            print("OPTIONS:", q.get("options"))
 
-            print("👉 SALVO DOMANDA:", q["question"])
+        print("QUIZ_SAVE_TIMING", json.dumps({"project_id": project_id, "quiz_id": str(quiz_id),
+            "phase": "preparation_including_explanation_repair", "seconds": round(time.monotonic() - preparation_started, 3)}))
+        insertion_started = time.monotonic()
+        db_save.execute(
+            text("""
+                insert into quizzes (id, project_id, user_id, created_at, num_questions, difficulty,question_style)
+                values (:id, :project_id, :user_id, now(), :num_questions, :difficulty, :question_style)
+            """),
+            {
+                "id": quiz_id,
+                "project_id": project_id,
+                "user_id": user_id,
+                "num_questions": req.num_questions,
+                "difficulty": req.difficulty or "medium",
+                "question_style": req.question_style or "balanced"
+            }
+        )
 
-            result = db_save.execute(
-                text("""
-                    insert into quiz_questions (
-                        quiz_id,
-                        question,
-                        correct_answer,
-                        options,
-                        explanation,
-                        explanation_long,
-                        source_document,
-                        source_page,
-                        topic,
-                        question_order
-                    )
-                    values (
-                        :quiz_id,
-                        :question,
-                        :correct_answer,
-                        :options,
-                        :explanation,
-                        :explanation_long,
-                        :source_document,
-                        :source_page,
-                        :topic,
-                        :question_order
-                    )
-                    returning id
-                """),
-                {
-                    "quiz_id": quiz_id,
-                    "question": q["question"],
-                    "correct_answer": q["correct_answer"],
-                    "options": json.dumps(q["options"]),
-                    "explanation": q.get("explanation"),
-                    "explanation_long": q.get("explanation_long"),
-                    "source_document": q.get("source_document"),
-                    "source_page": q.get("source_page"),
-                    "topic": q.get("topic"),
-                    "question_order": i
-                }
-            )
-
-            new_id = result.fetchone()[0]
-            q["id"] = str(new_id)   # 👈 QUESTO È IL FIX CRITICO
-            q["quiz_id"] = str(quiz_id)
-            saved_question_count += 1
-
-        if saved_question_count != req.num_questions:
-            raise ValueError(
-                "Quiz persistence invariant failed: "
-                f"requested {req.num_questions}, "
-                f"inserted {saved_question_count}"
-            )
-
+        question_ids = insert_quiz_questions(db_save, quiz_id, all_questions, req.num_questions)
+        print("QUIZ_SAVE_TIMING", json.dumps({"project_id": project_id, "quiz_id": str(quiz_id),
+            "phase": "quiz_and_question_inserts", "seconds": round(time.monotonic() - insertion_started, 3)}))
+        verification_started = time.monotonic()
         persisted_question_count = db_save.execute(
             text("""
                 select count(*)
@@ -13159,7 +13000,15 @@ async def generate_quiz(
                 f"found {persisted_question_count}"
             )
 
+        print("QUIZ_SAVE_TIMING", json.dumps({"project_id": project_id, "quiz_id": str(quiz_id),
+            "phase": "count_verification", "seconds": round(time.monotonic() - verification_started, 3)}))
+        commit_started = time.monotonic()
         db_save.commit()
+        for order, question in enumerate(all_questions):
+            question["id"] = question_ids[order]
+            question["quiz_id"] = str(quiz_id)
+        print("QUIZ_SAVE_TIMING", json.dumps({"project_id": project_id, "quiz_id": str(quiz_id),
+            "phase": "commit", "seconds": round(time.monotonic() - commit_started, 3)}))
         print("✅ COMMIT FATTO")
         print("💾 QUIZ STYLE SAVED:", req.question_style)
         log_quiz_phase("normalization_explanation_repair_and_persistence")

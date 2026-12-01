@@ -1,9 +1,8 @@
+# For a linked Blueprint only. Confirm the service name before syncing.
+# For an existing native service, switch its runtime to Docker in Settings.
 services:
   - type: web
     name: studyquiz-api2-ocr
-    env: python
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
-    aptPackages:
-      - tesseract-ocr
-      - poppler-utils
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .

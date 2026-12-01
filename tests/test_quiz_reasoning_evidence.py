@@ -1,3 +1,4 @@
+from quiz_options import resolve_correct_answer
 import ast
 import asyncio
 from copy import deepcopy
@@ -55,7 +56,7 @@ class ReasoningEvidenceTests(unittest.TestCase):
         quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'generate_quiz')
         nodes = [n for n in quiz.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ('validate_question', 'score_reasoning_quality')]
         ns = {'req': SimpleNamespace(difficulty='medium'), 'print': lambda *args: None,
-              'evaluate_reasoning_evidence': evaluate_reasoning_evidence, 'question_rejections': {}}
+              'evaluate_reasoning_evidence': evaluate_reasoning_evidence, 'question_rejections': {}, 'resolve_correct_answer': resolve_correct_answer}
         exec(compile(ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[])), 'validator_test', 'exec'), ns)
         for stem in ('What is possible for X?', 'During assessment, what is possible for X?', 'Which of the following conclusions follows about X?'):
             self.question['question'] = stem

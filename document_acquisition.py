@@ -6,6 +6,8 @@ but unresolved visual/embedded content. Partial != acquired. DOCX has no page
 percentage. OCR recovers text only, never certifies visual meaning.
 """
 import io
+import re
+import unicodedata
 from collections import Counter
 from zipfile import ZipFile
 
@@ -66,11 +68,34 @@ def _unit(number, text, visual=False, blank=False, errors=(), unsupported=False)
             'better_copy': status == 'failed' and 'parser_error' not in reasons and 'ocr_error' not in reasons}
 
 
+def _comparison_text(value):
+    # NFC preserves mathematical distinctions such as x² versus x2.
+    # Expand only typographic Latin ligatures; never strip punctuation or digits.
+    value = unicodedata.normalize("NFC", value).translate(str.maketrans({
+        "ﬀ": "ff", "ﬁ": "fi", "ﬂ": "fl", "ﬃ": "ffi", "ﬄ": "ffl",
+    }))
+    return re.sub(r"\s+", " ", value).strip()
+
+
 def _supplement(existing, recovered):
-    # Do not erase digital text. Remove exact repeated OCR lines only.
+    # Preserve the original digital text. Match complete passages only, with
+    # conservative formatting normalization; no fuzzy or semantic deletion.
+    digital = _comparison_text(existing)
+    if digital and digital == _comparison_text(recovered):
+        return existing.strip()
     lines = {line.strip() for line in existing.splitlines()}
-    extra = [line for line in recovered.splitlines() if line.strip() and line.strip() not in lines]
-    return '\n'.join([existing] + extra).strip()
+    extra = []
+    for line in recovered.splitlines():
+        if not line.strip() or line.strip() in lines:
+            continue
+        candidate = _comparison_text(line)
+        # Short labels/numbers may belong to a different table or diagram.
+        # Keep them unless they match an original complete line (above).
+        substantial = len(candidate) >= 40 and len(candidate.split()) >= 6
+        if substantial and re.search(r"(?<!\w)" + re.escape(candidate) + r"(?!\w)", digital):
+            continue
+        extra.append(line)
+    return "\n".join([existing] + extra).strip()
 
 
 def has_extraction_character_errors(value):
@@ -104,6 +129,7 @@ def acquire_document(data, filename):
             if damaged_text:
                 errors.append('text_encoding_anomaly')
             visual = False
+            ocr_visual = False
             blank = False
             try:
                 content = page.get_contents()
@@ -111,6 +137,10 @@ def acquire_document(data, filename):
                 # Painting, inline images, external forms/images and shading are
                 # evidence of possible educational visuals, not blank space.
                 visual = bool(ops & {b'Do', b'INLINE IMAGE', b'sh', b'S', b's', b'f', b'F', b'f*', b'B', b'B*', b'b', b'b*'})
+                # Keep visual limitations, but drawing paths/shading alone do
+                # not justify OCR of an otherwise readable text page. External
+                # forms remain conservative candidates: they can contain images.
+                ocr_visual = bool(ops & {b'Do', b'INLINE IMAGE'})
                 annotations = bool(page.get('/Annots'))
                 if annotations:
                     errors.append('unsupported_embedded_content')
@@ -119,7 +149,7 @@ def acquire_document(data, filename):
                 errors.append('inspection_error')
             # Reuse the existing page-local OCR once; do not guess missing digits,
             # erase original text or claim that OCR establishes exact provenance.
-            ocr_attempted = damaged_text or visual or (not block.text.strip() and not blank)
+            ocr_attempted = damaged_text or ocr_visual or (not block.text.strip() and not blank)
             if ocr_attempted:
                 try:
                     block.text = _supplement(block.text, ocr_pdf(data, block.page))

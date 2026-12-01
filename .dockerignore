@@ -1,0 +1,14 @@
+.git
+.env
+.env.*
+venv
+.venv
+node_modules
+**/__pycache__
+*.pyc
+.cache
+.pytest_cache
+benchmark-output
+*.cost-test.jsonl
+*.log
+.DS_Store
