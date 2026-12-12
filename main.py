@@ -10886,8 +10886,16 @@ async def generate_quiz(
     scope = resolve_learning_scope(
         project_id,
         topic_ids,
-        limit=80
+        limit=80, balance_topics=True
     )
+    # Plan only from eligible sources within the requested selection.
+    unavailable_topics = set(map(str, topic_ids)) - {str(t['id']) for t in scope['topics']}
+    if unavailable_topics:
+        print("GENERATION_SKIPPED_TOPICS", json.dumps({"project_id": str(project_id),
+            "activity": "quiz", "topic_ids": sorted(unavailable_topics)}))
+    if not scope['topics']:
+        db.close()
+        raise HTTPException(status_code=422, detail="Not enough usable study material in the selected categories. Select more categories or request fewer questions.")
 
     print("🧠 LEARNING SCOPE:", scope["scope_type"])
     print("📦 SCOPE CHUNKS:", scope["chunk_count"])
@@ -10913,11 +10921,7 @@ async def generate_quiz(
     # NEW LEARNING GRAPH RETRIEVAL
     # =====================================
 
-    scope = resolve_learning_scope(
-        project_id=project_id,
-        topic_ids=topic_ids,
-        limit=80, balance_topics=True
-    )
+    # Reuse the validated per-topic source pools above.
 
     print("🧠 LEARNING SCOPE:", scope["scope_type"])
 
@@ -12548,14 +12552,11 @@ async def generate_quiz(
 
     coverage = load_generation_coverage(db, user_id, project_id,
         [t['id'] for t in scope['topics']], 'quiz')
-    unavailable_topics = set(map(str, topic_ids)) - {str(t['id']) for t in scope['topics']}
-    if unavailable_topics:
-        db.close()
-        raise HTTPException(status_code=422, detail=f"{len(unavailable_topics)} selected topics have no eligible study sources. Review the selection.")
+
     coverage_plan = plan_topic_slots(scope['topics'], req.num_questions, coverage, req.question_style)
     if not coverage_plan:
         db.close()
-        raise HTTPException(status_code=422, detail="No eligible study topics have usable sources.")
+        raise HTTPException(status_code=422, detail="Not enough usable study material in the selected categories. Select more categories or request fewer flashcards.")
     print("QUIZ_TOPIC_PLAN", json.dumps(coverage_plan))
     coverage_gate = asyncio.Semaphore(3)
 
@@ -14213,11 +14214,12 @@ async def generate_flashcards(
 
         if not context_chunks:
             print("❌ NESSUN TESTO TROVATO NEL PROGETTO")
-            raise HTTPException(status_code=422, detail="No eligible study topics have usable sources.")
+            raise HTTPException(status_code=422, detail="Not enough usable study material in the selected categories. Select more categories or request fewer flashcards.")
 
         unavailable_topics = set(map(str, topic_ids)) - {str(t['id']) for t in scope['topics']}
         if unavailable_topics:
-            raise HTTPException(status_code=422, detail=f"{len(unavailable_topics)} selected topics have no eligible study sources. Review the selection.")
+            print("GENERATION_SKIPPED_TOPICS", json.dumps({"project_id": str(project_id),
+                "activity": "flashcards", "topic_ids": sorted(unavailable_topics)}))
 
         coverage = load_generation_coverage(db, user['id'], project_id,
             [t['id'] for t in scope['topics']], 'flashcards')
