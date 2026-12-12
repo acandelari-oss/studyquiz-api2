@@ -26,6 +26,20 @@ def _normalize_role_text(value):
     return re.sub(r"\s+", " ", normalized).strip()
 
 
+def is_standalone_closing_text(value):
+    """Only complete closing formulas, never a keyword inside teaching prose."""
+    normalized = _normalize_role_text(value)
+    normalized = re.sub(r"[^\w\s]", " ", normalized)
+    normalized = re.sub(r"\s+", " ", normalized).strip()
+    # Some slides contain an isolated decorative/OCR 'x' before the formula.
+    if normalized.startswith("x "):
+        normalized = normalized[2:]
+    return normalized in {
+        "any questions", "thank you", "thank you for your attention",
+        "grazie", "grazie per l attenzione", "ci sono domande", "avete domande",
+    }
+
+
 def _count_matches(text, patterns):
     return sum(1 for pattern in patterns if pattern in text)
 
@@ -35,6 +49,8 @@ def classify_chunk_role(
     page_number=None,
     doc_title=None,
 ):
+    if is_standalone_closing_text(chunk_text):
+        return "administrative"
     if any(_EXERCISE_HEADING.fullmatch(_normalize_role_text(line)) for line in str(chunk_text or "").splitlines()):
         return "exercise"
     text = _normalize_role_text(chunk_text)
@@ -249,6 +265,9 @@ def normalize_chunk_role(
     page_number=None,
     doc_title=None,
 ):
+    # Apply the narrow correction to acquired chunks on retry as well.
+    if stored_role == "teaching" and is_standalone_closing_text(chunk_text):
+        return "administrative"
     if stored_role in CHUNK_ROLES:
         return stored_role
 

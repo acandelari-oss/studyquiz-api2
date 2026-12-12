@@ -10,7 +10,7 @@ from quiz_persistence import insert_quiz_questions
 def question(index):
     return dict(question=f"Domanda {index}: l'élève?", correct_answer=1,
                 options=['no', 'sì'], explanation='Perché', explanation_long='Dettaglio',
-                source_document='fonte.pdf', source_page=3, topic='Argomento')
+                source_document='fonte.pdf', source_page=3, topic='Argomento', topic_id='topic-1')
 
 
 class QuizPersistenceTests(unittest.TestCase):
@@ -59,7 +59,7 @@ class QuizPersistenceTests(unittest.TestCase):
                 id INTEGER PRIMARY KEY, quiz_id TEXT, question TEXT NOT NULL,
                 correct_answer INTEGER, options TEXT, explanation TEXT,
                 explanation_long TEXT, source_document TEXT, source_page INTEGER,
-                topic TEXT, question_order INTEGER)'''))
+                topic TEXT, topic_id TEXT, question_order INTEGER)'''))
         with engine.begin() as conn:
             conn.execute(text("INSERT INTO quizzes VALUES ('good')"))
             mapping = insert_quiz_questions(conn, 'good', [question(i) for i in range(20)], 20)

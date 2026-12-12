@@ -1,5 +1,6 @@
 from ingestion_embeddings import embedding_batches, ordered_embeddings
 from quiz_persistence import insert_quiz_questions
+from topic_generation_coverage import load_generation_coverage, plan_topic_slots, missing_topic_groups
 from ingestion_text_safety import sanitize_acquired_text, safe_ingestion_row
 from quiz_reasoning import (evaluate_reasoning_evidence, reasoning_evidence_instructions,
     evidence_catalog, resolve_evidence_references, reasoning_response_format, reference_evidence_instructions)
@@ -873,6 +874,10 @@ def verify_user(authorization: str = Header(None)):
         raise HTTPException(status_code=401, detail="Invalid token")
 
     return response.json()
+
+
+from chat_archive import archive_router
+app.include_router(archive_router(SessionLocal, verify_user))
 
 
 # ======================
@@ -9959,7 +9964,7 @@ def expand_topics_with_db(project_id, topics, db):
 # LEARNING SCOPE
 # ======================
 
-def resolve_learning_scope(project_id: str, topic_ids=None, limit: int = 80):
+def resolve_learning_scope(project_id: str, topic_ids=None, limit: int = 80, balance_topics=False):
     db = SessionLocal()
 
     try:
@@ -10097,7 +10102,7 @@ def resolve_learning_scope(project_id: str, topic_ids=None, limit: int = 80):
 
         best_by_chunk = {}
         for candidate in eligible_candidates:
-            chunk_id = candidate["chunk_id"]
+            chunk_id = (candidate["chunk_id"], candidate["topic_id"]) if balance_topics else candidate["chunk_id"]
             current = best_by_chunk.get(chunk_id)
             candidate_key = (
                 candidate["_assignment_score"]
@@ -10138,7 +10143,16 @@ def resolve_learning_scope(project_id: str, topic_ids=None, limit: int = 80):
         else:
             random.shuffle(chunks)
 
-        chunks = chunks[:limit]
+        if balance_topics:
+            # Keep source pools per topic: shared chunks must not erase a topic.
+            from collections import defaultdict
+            grouped = defaultdict(list)
+            for chunk in sorted(chunks, key=lambda c: -(c.get('_assignment_score') or 0)):
+                if len(grouped[chunk['topic_id']]) < 8:
+                    grouped[chunk['topic_id']].append(chunk)
+            chunks = [c for group in grouped.values() for c in group]
+        else:
+            chunks = chunks[:limit]
         for candidate in chunks:
             candidate.pop("_assignment_score", None)
 
@@ -10902,7 +10916,7 @@ async def generate_quiz(
     scope = resolve_learning_scope(
         project_id=project_id,
         topic_ids=topic_ids,
-        limit=80
+        limit=80, balance_topics=True
     )
 
     print("🧠 LEARNING SCOPE:", scope["scope_type"])
@@ -11445,12 +11459,12 @@ async def generate_quiz(
 
             return None
 
-    async def generate_scenarios(n, refill_context=""):
+    async def generate_scenarios(n, refill_context="", source_chunks=None):
         import random
 
         scenario_chunks = random.sample(
-            retrieved_chunks,
-            min(30, len(retrieved_chunks))
+            source_chunks if source_chunks is not None else retrieved_chunks,
+            min(30, len(source_chunks if source_chunks is not None else retrieved_chunks))
         )
         hard_context_instruction = ""
 
@@ -11721,7 +11735,8 @@ async def generate_quiz(
         "final_accepted": 0,
     }
 
-    async def generate_batch(n, style, phase="initial", accepted_questions=(), rejection_feedback=()):
+    async def generate_batch(n, style, phase="initial", accepted_questions=(), rejection_feedback=(), source_chunks=None):
+        batch_chunks = source_chunks if source_chunks is not None else retrieved_chunks
         batch_start = time.time()
         if n <= 0:
             return []
@@ -11747,7 +11762,7 @@ async def generate_quiz(
         if style == "exam":
             scenarios = []
         else:
-            scenarios = await generate_scenarios(n, refill_context)
+            scenarios = await generate_scenarios(n, refill_context, source_chunks=batch_chunks)
 
         print("📊 SCENARIOS GENERATED:", len(scenarios))
         print("🚀 GENERATE_BATCH START")
@@ -11785,7 +11800,7 @@ async def generate_quiz(
                     ""
                 )
 
-                reasoning_material = scenario_source_material(scenario_obj, retrieved_chunks)
+                reasoning_material = scenario_source_material(scenario_obj, batch_chunks)
                 if not reasoning_material:
                     refill_rejections.append({"style": style, "codes": ["invalid_scenario_sources"]})
                     continue
@@ -12019,7 +12034,7 @@ async def generate_quiz(
                 points to the option justified by the explanation.
 
                 SUPPORTING MATERIAL:
-                {json.dumps(retrieved_chunks[:10], indent=2)}
+                {json.dumps(batch_chunks[:10], indent=2)}
                 """
 
             else:
@@ -12262,7 +12277,9 @@ async def generate_quiz(
             SUPPORTING MATERIAL ONLY:
             {json.dumps(reasoning_material, indent=2)}
             """
-            use_evidence_refs = style != "exam" and (req.difficulty or "").strip().lower() != "hard"
+            # Ground reasoning in server-owned passages at every difficulty.
+            # Hard keeps its model and cognitive requirements below/above.
+            use_evidence_refs = style != "exam"
             catalog = evidence_catalog(reasoning_material) if use_evidence_refs else {}
             if use_evidence_refs:
                 # Replace the legacy example (which omitted reasoning) entirely.
@@ -12270,6 +12287,8 @@ async def generate_quiz(
             elif style != "exam":
                 prompt += reasoning_evidence_instructions()
             prompt += refill_context
+            if source_chunks is not None:
+                prompt += "\nTARGET TOPIC: " + str(batch_chunks[0]['topic']) + "\nEvery question must assess this topic using the supplied sources."
             print("🎨 STYLE:", style)
             print("📝 PROMPT EXISTS:", "prompt" in locals())
             gpt_start = time.time()
@@ -12421,7 +12440,8 @@ async def generate_quiz(
 
                     
 
-                    if style != "exam" and not scenario_source_material(q, reasoning_material):
+                    if ((style != "exam" and not scenario_source_material(q, reasoning_material))
+                            or (source_chunks is not None and not scenario_source_material(q, batch_chunks))):
                         refill_rejections.append({"style": style, "question": q["question"], "codes": ["invalid_question_sources"]})
                         generation_diagnostics["refill_rejected" if phase == "refill" else "initial_rejected"] += 1
                         print("QUIZ_REJECTION", json.dumps({"project_id": project_id, "phase": phase, "style": style, "codes": ["invalid_question_sources"]}))
@@ -12526,55 +12546,36 @@ async def generate_quiz(
         return all_validated_questions  
     
 
+    coverage = load_generation_coverage(db, user_id, project_id,
+        [t['id'] for t in scope['topics']], 'quiz')
+    unavailable_topics = set(map(str, topic_ids)) - {str(t['id']) for t in scope['topics']}
+    if unavailable_topics:
+        db.close()
+        raise HTTPException(status_code=422, detail=f"{len(unavailable_topics)} selected topics have no eligible study sources. Review the selection.")
+    coverage_plan = plan_topic_slots(scope['topics'], req.num_questions, coverage, req.question_style)
+    if not coverage_plan:
+        db.close()
+        raise HTTPException(status_code=422, detail="No eligible study topics have usable sources.")
+    print("QUIZ_TOPIC_PLAN", json.dumps(coverage_plan))
+    coverage_gate = asyncio.Semaphore(3)
+
+    async def generate_topic_group(slots, phase="initial", accepted=()):
+        target = slots[0]
+        pool = [c for c in retrieved_chunks if c.get('topic_id') == target['topic_id']]
+        async with coverage_gate:
+            questions = await generate_batch(len(slots), target['style'], phase=phase,
+                accepted_questions=accepted, rejection_feedback=tuple(refill_rejections), source_chunks=pool)
+        assigned = []
+        for question, slot in zip(questions, slots):
+            question['topic'] = target['topic']
+            question['topic_id'] = target['topic_id']
+            question['_coverage_slot'] = slot['slot']
+            assigned.append(question)
+        return assigned
+
     all_questions = []
-    tasks = []
-
-    if req.question_style == "balanced":
-
-        exam_count = req.num_questions // 2
-
-        reasoning_count = (
-            req.num_questions - exam_count
-        )
-
-        tasks.append(
-            generate_batch(
-                exam_count,
-                "exam"
-            )
-        )
-
-        tasks.append(
-            generate_batch(
-                reasoning_count,
-                "reasoning"
-            )
-        )
-
-    else:
-
-        batch_size = (
-            4 if req.difficulty == "hard"
-            else 8
-        )
-
-        num_batches = (
-            req.num_questions + batch_size - 1
-        ) // batch_size
-
-        for i in range(num_batches):
-
-            n = min(
-                batch_size,
-                req.num_questions - i * batch_size
-            )
-
-            tasks.append(
-                generate_batch(
-                    n,
-                    req.question_style
-                )
-            )
+    coverage_batch_size = 4 if req.difficulty == 'hard' else 8
+    tasks = [generate_topic_group(group) for group in missing_topic_groups(coverage_plan, [], coverage_batch_size)]
 
     log_quiz_phase("source_and_prompt_preparation")
     results = await asyncio.gather(
@@ -12663,27 +12664,20 @@ async def generate_quiz(
 
         print("🔁 GENERO DOMANDE MANCANTI:", missing)
 
-        refill_style, refill_count = select_quiz_refill(all_questions, hard_question_type_by_object_id)
-        if refill_count <= 0:
-            break
-        print("QUIZ_REFILL_PLAN", json.dumps({"attempt": retry_count, "style": refill_style,
-              "requested": refill_count, "accepted": len(all_questions)}))
-
-        try:
-            extra_batch = await generate_batch(
-                refill_count,
-                refill_style,
-                phase="refill",
-                accepted_questions=tuple(all_questions),
-                rejection_feedback=tuple(refill_rejections),
-            )
-        except Exception as refill_error:
-            print(
-                "❌ REFILL BATCH FAILED — "
-                "CONTINUING WITH REMAINING RETRIES:",
-                repr(refill_error)
-            )
-            continue
+        groups = missing_topic_groups(coverage_plan, all_questions, coverage_batch_size)
+        print("QUIZ_REFILL_PLAN", json.dumps({"attempt": retry_count,
+            "requested": sum(len(g) for g in groups), "accepted": len(all_questions),
+            "topic_ids": [g[0]['topic_id'] for g in groups]}))
+        refill_style = "planned"
+        results = await asyncio.gather(*[
+            generate_topic_group(group, "refill", tuple(all_questions)) for group in groups
+        ], return_exceptions=True)
+        extra_batch = []
+        for result in results:
+            if isinstance(result, Exception):
+                print("QUIZ TOPIC REFILL FAILED:", type(result).__name__)
+            else:
+                extra_batch.extend(result)
 
         print(
             "🎲 REFILL STYLE:",
@@ -12784,13 +12778,14 @@ async def generate_quiz(
         for row in topic_category_rows
         if row[0]
     }
+    all_questions.sort(key=lambda q: q["_coverage_slot"])
     for question in all_questions:
         attribution = resolve_quiz_question_topic(
             question,
             chunk_topic_map,
             canonical_project_topics,
         )
-        question["topic"] = attribution["topic"]
+        question["topic"] = coverage_plan[question["_coverage_slot"]]["topic"]
         question["source_chunk_ids"] = attribution["source_chunk_ids"]
         repair_quiz_question_source(question)
 
@@ -13039,6 +13034,8 @@ async def generate_quiz(
         cost.metrics(generated_count=len(all_questions), saved_count=len(all_questions))
     print("🚀 RETURNING QUIZ")
     print("QUIZ ID:", quiz_id)
+    for question in all_questions:
+        question.pop("_coverage_slot", None)
     print("QUESTIONS:", len(all_questions))
     return {
         "quiz_id": quiz_id,
@@ -14178,6 +14175,7 @@ async def generate_flashcards(
     flashcards = [] # FONDAMENTALE: inizializza la lista qui
     
     try:
+        req = req or {}
         num_cards = 10
 
         topics_list = []
@@ -14194,6 +14192,8 @@ async def generate_flashcards(
                 topics_list = [topics_list]
 
         print(f"🔥 START FLASHCARDS: Project {project_id} | Topics: {topics_list}")
+        if type(num_cards) is not int or num_cards < 1:
+            raise HTTPException(status_code=422, detail="Choose a positive number of flashcards.")
 
         # =====================================
         # NEW LEARNING GRAPH RETRIEVAL
@@ -14202,7 +14202,7 @@ async def generate_flashcards(
         scope = resolve_learning_scope(
             project_id=project_id,
             topic_ids=req.get("topic_ids", []),
-            limit=30
+            limit=30, balance_topics=True
         )
 
         print("🧠 FLASHCARD LEARNING SCOPE:", scope["scope_type"])
@@ -14213,84 +14213,76 @@ async def generate_flashcards(
 
         if not context_chunks:
             print("❌ NESSUN TESTO TROVATO NEL PROGETTO")
-            return {"flashcards": []}
+            raise HTTPException(status_code=422, detail="No eligible study topics have usable sources.")
 
-        # 2. PREPARAZIONE CONTESTO E MAPPING
-        context_blocks = []
-        chunk_topic_map = {} 
-        for i, c in enumerate(context_chunks):
-            cid = f"CH-{i}"
-            topic_name = c.get("topic") or "General"
-            chunk_topic_map[cid] = topic_name
-            # Usiamo 'text' perché search_project_chunks restituisce dizionari con 'text'
-            context_blocks.append(
-                f"### CHUNK_ID: {cid} | TOPIC: {topic_name}\n{c.get('chunk_text', '')}"
-            )
+        unavailable_topics = set(map(str, topic_ids)) - {str(t['id']) for t in scope['topics']}
+        if unavailable_topics:
+            raise HTTPException(status_code=422, detail=f"{len(unavailable_topics)} selected topics have no eligible study sources. Review the selection.")
 
-        context_text = "\n\n".join(context_blocks)
-
-        prompt = f"""
-        Generate EXACTLY {num_cards} academic flashcards in JSON format.
-        
-        STRICT RULES:
-        1. Use ONLY the provided material.
-        2. Assign the correct 'chunk_id' to each card (e.g., "CH-0").
-        3. Aim for high-yield medical questions (Why, How, Mechanisms).
-
-        Material:
-        {context_text}
-
-        Expected JSON Structure:
-        {{
-          "flashcards": [
-            {{
-              "question": "...",
-              "answer": "...",
-              "chunk_id": "CH-X",
-              "difficulty": "medium"
-            }}
-          ]
-        }}
-        """
-
-        # 3. CHIAMATA A GPT
-        response = cost.call(client.chat.completions.create, cost_feature="flashcards", cost_suboperation="generation",
-            model="gpt-4o-mini",
-            temperature=0.4,
-            messages=[
-                {"role": "system", "content": "You are a professional medical tutor. You MUST always respond in JSON format."},
-                {"role": "user", "content": prompt}
-            ],
-            response_format={"type": "json_object"}
-        )
-        
-        gpt_text = response.choices[0].message.content
-        
-        # 4. PARSING E FILTRO
-        data = json.loads(gpt_text)
-        raw_cards = data.get("flashcards", [])
-        
+        coverage = load_generation_coverage(db, user['id'], project_id,
+            [t['id'] for t in scope['topics']], 'flashcards')
+        plan = plan_topic_slots(scope['topics'], num_cards, coverage)
+        print("FLASHCARD_TOPIC_PLAN", json.dumps(plan))
+        accepted = []
         seen = set()
-        for card in raw_cards:
-            q = card.get("question", "").strip().lower()
-            cid = str(card.get("chunk_id", "")).strip()
-            
-            # Verifichiamo che il chunk_id esista nella nostra mappa
-            if q and cid in chunk_topic_map and q not in seen:
-                card["topic"] = chunk_topic_map[cid]
-                seen.add(q)
-                flashcards.append(card)
-
-        # Limitiamo al numero richiesto
-        flashcards = flashcards[:num_cards]
+        generated_count = 0
+        # Bounded source context: at most four topics (32 chunks) per request.
+        for attempt in range(3):
+            groups = missing_topic_groups(plan, accepted)
+            if not groups:
+                break
+            for offset in range(0, len(groups), 4):
+                targets = {g[0]['topic_id']: g for g in groups[offset:offset + 4]}
+                pool = [c for c in context_chunks if c['topic_id'] in targets]
+                by_ref = {f'CH-{i}': c for i, c in enumerate(pool)}
+                material = [{'chunk_id': ref, 'topic_id': c['topic_id'],
+                             'topic': c['topic'], 'text': c['chunk_text']}
+                            for ref, c in by_ref.items()]
+                quotas = [{'topic_id': tid, 'count': len(slots)} for tid, slots in targets.items()]
+                prompt = ("Generate academic flashcards using ONLY the supplied material. "
+                    "Respect every topic quota. Cite the supporting chunk_id for each card. "
+                    "Each card must test a different concept. Return JSON: "
+                    '{"flashcards":[{"question":"...","answer":"...","chunk_id":"CH-0"}]}'
+                    + "\nTOPIC QUOTAS: " + json.dumps(quotas)
+                    + "\nALREADY ACCEPTED (do not repeat): " + json.dumps([c['question'] for c in accepted])
+                    + "\nMATERIAL: " + json.dumps(material, ensure_ascii=False))
+                response = await asyncio.to_thread(cost.bind_call(client.chat.completions.create,
+                    cost_feature="flashcards", cost_suboperation="generation", cost_attempt=attempt + 1),
+                    model="gpt-4o-mini", temperature=0.4,
+                    messages=[{"role": "system", "content": "You are an academic tutor. Respond in JSON."},
+                              {"role": "user", "content": prompt}], response_format={"type": "json_object"})
+                gpt_text = response.choices[0].message.content
+                raw_cards = json.loads(gpt_text).get('flashcards', [])
+                generated_count += len(raw_cards)
+                for card in raw_cards:
+                    if not isinstance(card, dict):
+                        continue
+                    q = str(card.get('question') or '').strip()
+                    answer = str(card.get('answer') or '').strip()
+                    source = by_ref.get(str(card.get('chunk_id', '')))
+                    key = ' '.join(q.lower().split())
+                    if not q or not answer or key in seen or source is None:
+                        continue
+                    slots = targets[source['topic_id']]
+                    if not slots:
+                        continue
+                    slot = slots.pop(0)
+                    accepted.append(dict(question=q, answer=answer, topic=source['topic'],
+                        topic_id=source['topic_id'], _coverage_slot=slot['slot']))
+                    seen.add(key)
+        if len(accepted) != num_cards:
+            raise HTTPException(status_code=503, detail="Unable to cover the requested topics with enough flashcards. No partial deck was saved.")
+        flashcards = sorted(accepted, key=lambda c: c['_coverage_slot'])
+        for card in flashcards:
+            card.pop('_coverage_slot', None)
 
         # 5. SALVATAGGIO NEL DATABASE
         for card in flashcards:
             # Usiamo text() per coerenza con il tuo stile
             result = db.execute(
                 text("""
-                    INSERT INTO flashcards (project_id, user_id, question, answer, topic)
-                    VALUES (:project_id, :user_id, :question, :answer, :topic)
+                    INSERT INTO flashcards (project_id, user_id, question, answer, topic, topic_id)
+                    VALUES (:project_id, :user_id, :question, :answer, :topic, :topic_id)
                     RETURNING id
                 """),
                 {
@@ -14298,16 +14290,21 @@ async def generate_flashcards(
                     "user_id": user["id"],
                     "question": card.get("question"),
                     "answer": card.get("answer"),
-                    "topic": card.get("topic")
+                    "topic": card.get("topic"),
+                    "topic_id": card.get("topic_id")
                 }
             )
             card["id"] = result.fetchone()[0]
 
         db.commit()
         if cost.enabled():
-            cost.metrics(requested_count=num_cards, generated_count=len(raw_cards), saved_count=len(flashcards))
+            cost.metrics(requested_count=num_cards, generated_count=generated_count, saved_count=len(flashcards))
         return {"flashcards": flashcards}
 
+    except HTTPException:
+        db.rollback()
+        cost.outcome("failed")
+        raise
     except Exception as e:
         if db: db.rollback()
         cost.outcome("failed")

@@ -126,3 +126,26 @@ class ChunkRoleClassificationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class ClosingSlideTests(unittest.TestCase):
+    def test_isolated_closing_formulas_including_reported_chunk(self):
+        from chunk_roles import normalize_chunk_role
+        for value in ['x “ANY QUESTIONS?”', 'ANY QUESTIONS?', 'Thank you!', 'Grazie per l’attenzione.']:
+            with self.subTest(value=value):
+                self.assertEqual(classify_chunk_role(value, page_number=26), 'administrative')
+                self.assertEqual(normalize_chunk_role('teaching', value), 'administrative')
+
+    def test_does_not_discard_real_questions_or_mixed_slides(self):
+        from chunk_roles import normalize_chunk_role
+        for value in ['Any questions about how entrepreneurs assess risk?',
+                      'ANY QUESTIONS?\nDecision making under uncertainty uses probability estimates.',
+                      'Thank you messages improve customer retention.',
+                      'Questions: Why does demand decrease when prices rise?',
+                      'x = 2. Any questions?', 'Avete domande sulla valutazione del rischio?']:
+            with self.subTest(value=value):
+                self.assertEqual(normalize_chunk_role('teaching', value), 'teaching')
+                self.assertEqual(classify_chunk_role(value), 'teaching')
+
+    def test_preserves_other_explicit_roles(self):
+        from chunk_roles import normalize_chunk_role
+        self.assertEqual(normalize_chunk_role('exercise', 'Any questions?'), 'exercise')

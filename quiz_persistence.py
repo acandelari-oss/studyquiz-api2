@@ -3,7 +3,7 @@ import json
 from sqlalchemy import text
 
 FIELDS = ('quiz_id', 'question', 'correct_answer', 'options', 'explanation',
-          'explanation_long', 'source_document', 'source_page', 'topic', 'question_order')
+          'explanation_long', 'source_document', 'source_page', 'topic', 'topic_id', 'question_order')
 
 
 def insert_quiz_questions(db, quiz_id, questions, expected_count):

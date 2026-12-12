@@ -37,28 +37,30 @@ class QuizRefillTests(unittest.TestCase):
         self.assertIn('not merely their wording', context)
         self.assertEqual(self.ns['quiz_refill_context']([], []), '')
 
-    def test_actual_refill_loop_passes_feedback_and_stops_at_exact_count(self):
-        exam = [{'question': f'Existing distinct exam question number {i}'} for i in range(2)]
-        styles = {id(q): 'exam' for q in exam}
+    def test_actual_refill_loop_targets_missing_slots_and_stops_at_exact_count(self):
+        from topic_generation_coverage import missing_topic_groups
+        plan = [dict(slot=i, topic_id='a', topic='A', style='exam' if i < 2 else 'reasoning') for i in range(5)]
+        accepted = [{'question': f'Existing question {i}', '_coverage_slot': i} for i in range(2)]
         calls = []
-        async def generate_batch(n, style, **kwargs):
-            calls.append((n, style, kwargs))
-            rows = [{'question': f'New reasoning question {len(calls)} number {i}'} for i in range(n)]
-            for q in rows: styles[id(q)] = style
-            return rows
-        self.ns.update(req=SimpleNamespace(question_style='balanced', num_questions=5), all_questions=exam,
-            hard_question_type_by_object_id=styles, retry_count=0, max_retries=10, generation_diagnostics={'refill_accepted': 0},
-            cost=SimpleNamespace(metrics=lambda **kw: None), refill_rejections=[{'codes': ['heuristic_score_rejection']}],
-            seen_questions=set(), generate_batch=generate_batch, print=lambda *args: None)
+        async def generate_topic_group(slots, phase, accepted):
+            calls.append((slots, phase, accepted))
+            return [{'question': f'New distinct question slot {slot["slot"]}', '_coverage_slot': slot['slot']} for slot in slots]
+        self.ns.update(asyncio=asyncio, req=SimpleNamespace(question_style='balanced', num_questions=5),
+            project_id='p', all_questions=accepted, coverage_plan=plan, coverage_batch_size=4,
+            missing_topic_groups=missing_topic_groups, generate_topic_group=generate_topic_group,
+            retry_count=0, max_retries=10, generation_diagnostics={'refill_accepted': 0},
+            cost=SimpleNamespace(metrics=lambda **kw: None), refill_rejections=[],
+            seen_questions=set(), print=lambda *args: None)
         loop = next(n for n in self.quiz.body if isinstance(n, ast.While) and 'retry_count' in ast.unparse(n.test))
         wrapper = ast.parse('async def run():\n    pass').body[0]
         wrapper.body = [ast.Global(names=['retry_count']), loop]
         exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])), 'loop', 'exec'), self.ns)
         asyncio.run(self.ns['run']())
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0][:2], (3, 'reasoning'))
-        self.assertEqual(len(calls[0][2]['accepted_questions']), 2)
-        self.assertEqual(calls[0][2]['rejection_feedback'][0]['codes'], ['heuristic_score_rejection'])
+        self.assertEqual([s['slot'] for s in calls[0][0]], [2, 3, 4])
+        self.assertTrue(all(s['style'] == 'reasoning' for s in calls[0][0]))
+        self.assertEqual(calls[0][1], 'refill')
+        self.assertEqual(len(calls[0][2]), 2)
         self.assertEqual(len(self.ns['all_questions']), 5)
 
     def test_context_reaches_scenario_and_question_requests(self):
