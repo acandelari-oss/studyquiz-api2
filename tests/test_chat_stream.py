@@ -38,3 +38,18 @@ class StreamingTests(unittest.TestCase):
         source = Upstream(['partial'], 'length')
         self.assertEqual(self.collect(source)[-1]['type'], 'error')
         self.assertTrue(source.closed)
+
+    def test_oral_clarification_has_no_grade_and_waits_for_validation(self):
+        from oral_evaluation import normalize_oral_response
+        data = dict(intent='clarification', evaluation=None, score=None, feedback='Which part?',
+                    wrong_claims=[], unverified_claims=[], missing=[], hint='', explanation='')
+        events = self.collect(Upstream(list(json.dumps(data))), structured=True, validate=normalize_oral_response)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]['type'], 'done')
+        self.assertIsNone(events[0]['data']['score'])
+
+    def test_invalid_oral_response_does_not_publish_feedback(self):
+        from oral_evaluation import normalize_oral_response
+        events = self.collect(Upstream([json.dumps({'feedback':'Correct!'})]),
+                              structured=True, validate=normalize_oral_response)
+        self.assertEqual([e['type'] for e in events], ['error'])

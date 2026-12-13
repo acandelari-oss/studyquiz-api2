@@ -5,7 +5,7 @@ from jiter import from_json
 from fastapi.responses import StreamingResponse
 
 
-def stream_chat(create, metadata=None, structured=False):
+def stream_chat(create, metadata=None, structured=False, validate=None):
     def events():
         upstream = None
         try:
@@ -30,14 +30,16 @@ def stream_chat(create, metadata=None, structured=False):
                         text = "\n\n".join(partial.get(key, "") for key in ("feedback", "explanation", "hint") if isinstance(partial.get(key), str))
                     except ValueError:
                         text = ""
-                if text and text != displayed:
+                if text and text != displayed and validate is None:
                     displayed = text
                     yield json.dumps({"type": "text", "text": text}) + "\n"
             if not finished or not content.strip():
                 raise ValueError("Incomplete response")
             if structured:
                 data = json.loads(content.replace("```json", "").replace("```", "").strip())
-                if data.get("evaluation") not in ("correct", "partial", "incorrect") or not isinstance(data.get("score"), (float, int)):
+                if validate is not None:
+                    data = validate(data)
+                elif data.get("evaluation") not in ("correct", "partial", "incorrect") or not isinstance(data.get("score"), (float, int)):
                     raise ValueError("Invalid evaluation")
             else:
                 data = {"answer": content, **(metadata or {})}

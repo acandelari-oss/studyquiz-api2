@@ -1,6 +1,7 @@
+from oral_evaluation import oral_prompt, normalize_oral_response
 from ingestion_embeddings import embedding_batches, ordered_embeddings
 from quiz_persistence import insert_quiz_questions
-from topic_generation_coverage import load_generation_coverage, plan_topic_slots, missing_topic_groups
+from topic_generation_coverage import load_generation_coverage, plan_topic_slots, missing_topic_groups, record_topic_round, reassign_failed_slots
 from ingestion_text_safety import sanitize_acquired_text, safe_ingestion_row
 from quiz_reasoning import (evaluate_reasoning_evidence, reasoning_evidence_instructions,
     evidence_catalog, resolve_evidence_references, reasoning_response_format, reference_evidence_instructions)
@@ -12576,7 +12577,8 @@ async def generate_quiz(
 
     all_questions = []
     coverage_batch_size = 4 if req.difficulty == 'hard' else 8
-    tasks = [generate_topic_group(group) for group in missing_topic_groups(coverage_plan, [], coverage_batch_size)]
+    initial_groups = missing_topic_groups(coverage_plan, [], coverage_batch_size)
+    tasks = [generate_topic_group(group) for group in initial_groups]
 
     log_quiz_phase("source_and_prompt_preparation")
     results = await asyncio.gather(
@@ -12648,6 +12650,9 @@ async def generate_quiz(
     print("📋 UNIQUE QUESTIONS")
 
     
+    topic_failures = {}
+    record_topic_round(initial_groups, all_questions, topic_failures)
+
     # REFILL MISSING QUESTIONS 😄
     retry_count = 0
     max_retries = 10
@@ -12665,7 +12670,14 @@ async def generate_quiz(
 
         print("🔁 GENERO DOMANDE MANCANTI:", missing)
 
-        groups = missing_topic_groups(coverage_plan, all_questions, coverage_batch_size)
+        changes = reassign_failed_slots(coverage_plan, all_questions, scope['topics'], coverage, topic_failures)
+        if changes:
+            print("QUIZ_TOPIC_REASSIGNMENT", json.dumps({"project_id": str(project_id), "changes": changes}))
+        groups = [g for g in missing_topic_groups(coverage_plan, all_questions, coverage_batch_size)
+                  if topic_failures.get((g[0]['topic_id'], g[0]['style']), 0) < 2]
+        if not groups:
+            print("QUIZ_REFILL_EXHAUSTED", json.dumps({"project_id": str(project_id), "accepted": len(all_questions)}))
+            break
         print("QUIZ_REFILL_PLAN", json.dumps({"attempt": retry_count,
             "requested": sum(len(g) for g in groups), "accepted": len(all_questions),
             "topic_ids": [g[0]['topic_id'] for g in groups]}))
@@ -12685,6 +12697,7 @@ async def generate_quiz(
             refill_style
         )
         if not extra_batch:
+            record_topic_round(groups, all_questions, topic_failures)
             print(
                 "⚠️ ZERO-YIELD REFILL — "
                 "CONTINUING WITH REMAINING RETRIES"
@@ -12717,6 +12730,8 @@ async def generate_quiz(
 
             if len(all_questions) >= req.num_questions:
                 break
+
+        record_topic_round(groups, all_questions, topic_failures)
 
         print(
             "📦 EXTRA BATCH SIZE:",
@@ -16688,7 +16703,7 @@ async def active_recall_question(project_id: str, req: ActiveRecallRequest, user
     if is_full_project:
         rows = db.execute(
             text("""
-                SELECT chunk_text, doc_title, page, topic
+                SELECT chunk_text, doc_title, page, topic, id
                 FROM chunks
                 WHERE project_id = :project_id
                 AND chunk_role = 'teaching'
@@ -16705,7 +16720,7 @@ async def active_recall_question(project_id: str, req: ActiveRecallRequest, user
     else:
         rows = db.execute(
             text("""
-                SELECT chunk_text, doc_title, page, topic
+                SELECT chunk_text, doc_title, page, topic, id
                 FROM chunks
                 WHERE project_id = :project_id
                 AND chunk_role = 'teaching'
@@ -16795,11 +16810,15 @@ async def active_recall_question(project_id: str, req: ActiveRecallRequest, user
         # Fallback in caso di errore JSON
         data = {"question": f"Explain a key mechanism of {current_focus} based on the text.", "concept": current_focus}
     
+    data["source_chunk_ids"] = [str(r[4]) for r in selected_rows]
     return data
 
 from typing import Optional
 
 class ActiveRecallEvaluateRequest(BaseModel):
+    project_id: Optional[str] = None
+    source_chunk_ids: list[str] = []
+    language: str = "English"
     stream: bool = False
     question: str
     student_answer: str
@@ -16961,78 +16980,37 @@ async def get_flashcards_detailed_stats(project_id: str, user = Depends(verify_u
 
 @app.post("/active_recall_evaluate")
 @cost.operation("oral_practice")
-async def active_recall_evaluate(req: ActiveRecallEvaluateRequest):
-
-    history_text = "\n".join(req.history or [])
-
-    prompt = f"""
-    You are a supportive study tutor evaluating a student's answer using semantic reasoning.
-
-    Question:
-    {req.question}
-
-    Previous answers:
-    {history_text}
-
-    Latest answer:
-    {req.student_answer}
-
-    Evaluation rules:
-    - CONCEPTUAL FOCUS: Identify the core concepts of a correct answer. If the student mentions a concept using synonyms or shorthand (e.g., "no more movement" instead of "cannot move anymore"), consider it PRESENT.
-    - MEANING OVER WORDING: Do not penalize the student for using different vocabulary. If the "Main Idea" is there, it is CORRECT.
-    - NO REDUNDANCY: Do NOT list a concept in the "missing" array if the student has already expressed it, even partially or briefly.
-    - SUBJECT KNOWLEDGE ONLY: Do not give spelling, grammar, punctuation, pronunciation, or writing-style advice in feedback, hints, explanations, or missing items. Answers may be speech transcripts; do not penalize transcription errors when the intended concept is clear.
-    - USEFUL HINTS ONLY: A hint must address a specific missing or incorrect subject concept. If the answer is correct and no conceptual correction is needed, return an empty string for "hint". Do not invent a language or presentation issue to fill this field.
-    
-
-    Scoring:
-    - correct: Core concepts are present (even if brief or using synonyms).
-    - partial: Concept is understood but a CRITICAL, non-implied consequence is missing.
-    - incorrect: The core concept is missing or fundamentally wrong.
-
-    Return ONLY JSON:
-    {{
-    "evaluation": "correct | partial | incorrect",
-    "score": 0-1,
-    "feedback": "Concise, supportive feedback. If they are right, tell them!",
-    "missing": ["Only list things truly not mentioned or implied"],
-    "wrong_claims": ["..."],
-    "hint": "A subject-specific conceptual hint, or an empty string when none is needed",
-    "explanation": "Clear explanation of the concept"
-    }}
-    """
-
+async def active_recall_evaluate(req: ActiveRecallEvaluateRequest, user = Depends(verify_user)):
+    sources = []
+    if req.project_id:
+        db = SessionLocal()
+        try:
+            owner = db.execute(text("select id from projects where id = :pid and user_id = :uid"),
+                {"pid": req.project_id, "uid": user['id']}).first()
+            if not owner:
+                raise HTTPException(status_code=404, detail="Project not found")
+            if req.source_chunk_ids:
+                rows = db.execute(text("""select chunk_text, doc_title, page from chunks
+                    where project_id = :pid and cast(id as text) in :ids
+                    and chunk_role = 'teaching'""").bindparams(bindparam('ids', expanding=True)),
+                    {"pid": req.project_id, "ids": req.source_chunk_ids[:12]}).fetchall()
+                sources = [{"text": r[0], "document": r[1], "page": r[2]} for r in rows]
+        finally:
+            db.close()
+    prompt = oral_prompt(req.question, req.student_answer, req.history or [], sources, req.language)
+    kwargs = dict(model="gpt-4o-mini", temperature=0.1, response_format={"type": "json_object"},
+        messages=[{"role": "system", "content": prompt}])
     if req.stream:
-        return stream_chat(lambda: cost.call(client.chat.completions.create, cost_feature="oral_practice", cost_suboperation="evaluation",
-            model="gpt-4o-mini", temperature=0.3, stream=True,
-            messages=[{"role": "system", "content": "You evaluate student answers."},
-                      {"role": "user", "content": prompt}]), structured=True)
-
-    response = cost.call(client.chat.completions.create, cost_feature="oral_practice", cost_suboperation="evaluation",
-        model="gpt-4o-mini",
-        temperature=0.3,
-        messages=[
-            {"role": "system", "content": "You evaluate student answers."},
-            {"role": "user", "content": prompt}
-        ]
-    )
-
-    content = response.choices[0].message.content.strip()
-    content = content.replace("```json","").replace("```","").strip()
-
+        return stream_chat(lambda: cost.call(client.chat.completions.create,
+            cost_feature="oral_practice", cost_suboperation="evaluation", stream=True, **kwargs),
+            structured=True, validate=normalize_oral_response)
+    response = cost.call(client.chat.completions.create,
+        cost_feature="oral_practice", cost_suboperation="evaluation", **kwargs)
     try:
-        data = json.loads(content)
-    except:
-        cost.outcome("fallback")
-        data = {
-            "evaluation": "incorrect",
-            "score": 0,
-            "feedback": "The answer needs more explanation.",
-            "hint": "Try explaining the concept step by step.",
-            "explanation": "Review the concept and try again."
-        }
+        return normalize_oral_response(json.loads(response.choices[0].message.content))
+    except (ValueError, TypeError):
+        raise HTTPException(status_code=502, detail="Evaluation unavailable. Please try again.")
 
-    return data
 # ======================
 # STUDY SESSION
 # ======================

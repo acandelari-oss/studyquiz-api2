@@ -73,3 +73,41 @@ def load_generation_coverage(db, user_id, project_id, topic_ids, activity):
                        'topic_ids': list(dict.fromkeys(topic_ids))}).fetchall()
     return {str(row[0]): {'generated_count': row[1], 'last_generated_at': row[2]}
             for row in rows}
+
+
+def record_topic_round(groups, accepted, failures):
+    """Count rounds with no accepted progress per topic/style, after deduplication."""
+    filled = {q.get('_coverage_slot') for q in accepted}
+    attempted = defaultdict(set)
+    for group in groups:
+        for slot in group:
+            attempted[(slot['topic_id'], slot['style'])].add(slot['slot'])
+    for key, slots in attempted.items():
+        failures[key] = 0 if slots & filled else failures.get(key, 0) + 1
+
+
+def reassign_failed_slots(plan, accepted, topics, coverage, failures, threshold=2):
+    """Move only unfilled slots; never change style, accepted work or scope."""
+    filled = {q.get('_coverage_slot') for q in accepted}
+    eligible = list({str(t['id']): t for t in topics}.values())
+    random.shuffle(eligible)
+    counts = defaultdict(int)
+    for slot in plan:
+        counts[slot['topic_id']] += 1
+    changes = []
+    for slot in plan:
+        old = slot['topic_id']
+        if slot['slot'] in filled or failures.get((old, slot['style']), 0) < threshold:
+            continue
+        candidates = [t for t in eligible if str(t['id']) != old
+                      and failures.get((str(t['id']), slot['style']), 0) < threshold]
+        if not candidates:
+            continue
+        target = min(candidates, key=lambda t: (counts[str(t['id'])],
+            coverage.get(str(t['id']), {}).get('generated_count', 0)))
+        new = str(target['id'])
+        counts[old] -= 1
+        counts[new] += 1
+        slot.update(topic_id=new, topic=target['topic'])
+        changes.append(dict(slot=slot['slot'], previous_topic_id=old, topic_id=new, style=slot['style']))
+    return changes
