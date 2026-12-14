@@ -6941,8 +6941,8 @@ def process_topics_task(
         if expected_run_id is not None and str(document_state[1]) != str(expected_run_id):
             return False
         run_id = str(document_state[1] or uuid.uuid4())
-        if document_state[0] in ('ready', 'building', 'failed'):
-            return document_state[0] == 'ready'
+        if document_state[0] in ('ready', 'building', 'failed', 'ignored'):
+            return document_state[0] in ('ready', 'ignored')
         if document_state[0] is None and db.execute(text("select id from topics where project_id=:project_id and document_id=:document_id limit 1"),
                 {"project_id": project_id, "document_id": document_id}).fetchone():
             return True
@@ -7156,6 +7156,44 @@ def process_topics_task(
             eligible_chunks=chunk_eligibility_counts[0],
             excluded_chunks=chunk_eligibility_counts[1],
         )
+
+        if os.getenv("DOUNO_DOCUMENT_SUITABILITY", "0") == "1":
+            if not _table_column_available(db, "documents", "suitability_review"):
+                raise ValueError("Document suitability requires migration 20261214_document_suitability.sql")
+            from document_suitability import assess_document_suitability
+            review_rows = db.execute(text("""select id, page, chunk_text from chunks
+                where project_id=:p and document_id=:d order by page, id"""),
+                {"p": project_id, "d": document_id}).fetchall()
+            def request_suitability(prompt):
+                response = cost.call(client.chat.completions.create, cost_feature="taxonomy",
+                    cost_suboperation="document_suitability", model="gpt-4o-mini", temperature=0,
+                    response_format={"type":"json_object"}, messages=[{"role":"user","content":prompt}])
+                return json.loads(response.choices[0].message.content)
+            review = assess_document_suitability([
+                {"chunk_id":r[0], "page":r[1], "text":r[2] or ''} for r in review_rows], request_suitability)
+            _lock_taxonomy_scope(db, project_id, module_id, document_id, require_editable=True)
+            if not document_attempt_current(db, project_id, document_id, run_id):
+                return False
+            db.execute(text("""update documents set suitability_review=cast(:review as jsonb)
+                where project_id=:p and id=:d"""),
+                {"review":json.dumps(review), "p":project_id,"d":document_id})
+            print("DOCUMENT_SUITABILITY", json.dumps({"project_id":project_id,"document_id":document_id,
+                "decision":review['decision'],"reason":review['reason']}))
+            if review['decision'] == 'insufficient':
+                replace_document_taxonomy(db, project_id, document_id)
+                # Preserve raw sources, but exclude this document from all teaching retrieval.
+                db.execute(text("""update documents set suitability_review = suitability_review ||
+                    jsonb_build_object('original_chunk_roles', (select jsonb_object_agg(id::text, chunk_role)
+                    from chunks where project_id=:p and document_id=:d))
+                    where project_id=:p and id=:d"""), {"p":project_id,"d":document_id})
+                db.execute(text("""update chunks set chunk_role='administrative'
+                    where project_id=:p and document_id=:d"""), {"p":project_id,"d":document_id})
+                db.execute(text("""update documents set taxonomy_status='ignored'
+                    where project_id=:p and id=:d"""), {"p":project_id,"d":document_id})
+                refresh_taxonomy_status(db, project_id, module_id)
+                db.commit()
+                return True
+            db.commit()
 
         taxonomy_language = None
         taxonomy_language_confidence = None

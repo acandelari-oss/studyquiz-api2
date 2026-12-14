@@ -40,7 +40,7 @@ def queue_document(db, project_id, document_id, module_id):
     has_topics = db.execute(text('''select id from topics where project_id=:project_id
         and document_id=:document_id limit 1'''),
         {'project_id':project_id, 'document_id':document_id}).fetchone()
-    if row[1] in ('ready', 'building', 'failed') or (row[1] is None and has_topics):
+    if row[1] in ('ready', 'building', 'failed', 'ignored') or (row[1] is None and has_topics):
         return False
     db.execute(text("""update documents set taxonomy_status='queued', taxonomy_run_id=coalesce(taxonomy_run_id, :run_id)
         where project_id=:project_id and id=:document_id"""),
