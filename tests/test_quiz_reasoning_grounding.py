@@ -1,3 +1,4 @@
+from generation_failures import raise_if_quota_exhausted
 import ast
 import asyncio
 import json
@@ -12,16 +13,16 @@ from unittest.mock import Mock
 
 class ReasoningGroundingTests(unittest.TestCase):
     def setUp(self):
-        tree = ast.parse(Path('main.py').read_text())
-        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'generate_quiz')
+        tree = ast.parse(Path('quiz_generation_service.py').read_text())
+        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'prepare_quiz')
         names = {'scenario_source_material', 'generate_reasoning_chain', 'generate_batch', 'fails_basic_reasoning_check'}
         nodes = [n for n in quiz.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in names]
         hard_names = {'render_hard_quiz_specification', 'render_hard_exam_formats'}
-        hard_nodes = [n for n in tree.body if
+        hard_nodes = [n for n in ast.parse(Path('main.py').read_text()).body if
                       (isinstance(n, ast.FunctionDef) and n.name in hard_names) or
                       (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'HARD_QUIZ_SPEC' for t in n.targets))]
-        patterns = next(n for n in tree.body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'LOW_QUALITY_PATTERNS' for t in n.targets))
-        self.ns = {'asyncio': asyncio, 'json': json, 'time': time, 'print': lambda *args: None,
+        patterns = next(n for n in ast.parse(Path('main.py').read_text()).body if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'LOW_QUALITY_PATTERNS' for t in n.targets))
+        self.ns = {'raise_if_quota_exhausted': raise_if_quota_exhausted, 'asyncio': asyncio, 'json': json, 'time': time, 'print': lambda *args: None,
             'req': SimpleNamespace(difficulty='medium', language='English'), 'project_id': 'test-project',
             'cost': SimpleNamespace(bind_call=lambda fn, **kw: fn, outcome=lambda *args: None),
             'refill_rejections': [], 'question_rejections': {}, 'hard_question_type_by_object_id': {},

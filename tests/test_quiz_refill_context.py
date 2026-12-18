@@ -1,3 +1,4 @@
+from generation_failures import raise_if_quota_exhausted
 import ast
 import asyncio
 import json
@@ -8,9 +9,9 @@ import unittest
 
 class QuizRefillTests(unittest.TestCase):
     def setUp(self):
-        tree = ast.parse(Path('main.py').read_text())
-        self.quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'generate_quiz')
-        self.ns = {'json': json, 'req': SimpleNamespace(question_style='balanced', num_questions=20)}
+        tree = ast.parse(Path('quiz_generation_service.py').read_text())
+        self.quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'prepare_quiz')
+        self.ns = {'raise_if_quota_exhausted': raise_if_quota_exhausted, 'json': json, 'req': SimpleNamespace(question_style='balanced', num_questions=20)}
         helpers = [n for n in self.quiz.body if isinstance(n, ast.FunctionDef) and n.name in ('select_quiz_refill', 'quiz_refill_context')]
         exec(compile(ast.fix_missing_locations(ast.Module(body=helpers, type_ignores=[])), 'helpers', 'exec'), self.ns)
 
@@ -38,7 +39,7 @@ class QuizRefillTests(unittest.TestCase):
         self.assertEqual(self.ns['quiz_refill_context']([], []), '')
 
     def test_actual_refill_loop_targets_missing_slots_and_stops_at_exact_count(self):
-        from topic_generation_coverage import missing_topic_groups
+        from topic_generation_coverage import missing_topic_groups, reassign_failed_slots, record_topic_round
         plan = [dict(slot=i, topic_id='a', topic='A', style='exam' if i < 2 else 'reasoning') for i in range(5)]
         accepted = [{'question': f'Existing question {i}', '_coverage_slot': i} for i in range(2)]
         calls = []
@@ -46,7 +47,8 @@ class QuizRefillTests(unittest.TestCase):
             calls.append((slots, phase, accepted))
             return [{'question': f'New distinct question slot {slot["slot"]}', '_coverage_slot': slot['slot']} for slot in slots]
         self.ns.update(asyncio=asyncio, req=SimpleNamespace(question_style='balanced', num_questions=5),
-            project_id='p', all_questions=accepted, coverage_plan=plan, coverage_batch_size=4,
+            project_id='p', plan_override=None, allow_reassignment=False, scope={'topics': [{'id': 'a', 'topic': 'A'}]}, coverage={}, topic_failures={},
+            reassign_failed_slots=reassign_failed_slots, record_topic_round=record_topic_round, all_questions=accepted, coverage_plan=plan, coverage_batch_size=4,
             missing_topic_groups=missing_topic_groups, generate_topic_group=generate_topic_group,
             retry_count=0, max_retries=10, generation_diagnostics={'refill_accepted': 0},
             cost=SimpleNamespace(metrics=lambda **kw: None), refill_rejections=[],

@@ -52,8 +52,8 @@ class ReasoningEvidenceTests(unittest.TestCase):
                              'derivation': 'Applying the requirement for B to X rules out A.', 'conclusion': 'X cannot perform A'}}
 
     def test_actual_medium_validator_accepts_same_inference_with_any_opening(self):
-        tree = ast.parse(Path('main.py').read_text())
-        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'generate_quiz')
+        tree = ast.parse(Path('quiz_generation_service.py').read_text())
+        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'prepare_quiz')
         nodes = [n for n in quiz.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in ('validate_question', 'score_reasoning_quality')]
         ns = {'req': SimpleNamespace(difficulty='medium'), 'print': lambda *args: None,
               'evaluate_reasoning_evidence': evaluate_reasoning_evidence, 'question_rejections': {}, 'resolve_correct_answer': resolve_correct_answer}

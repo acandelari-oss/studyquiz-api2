@@ -9,8 +9,8 @@ from unittest.mock import Mock
 
 class QuizPhaseTimingTests(unittest.TestCase):
     def test_phase_durations_use_monotonic_time_and_no_question_content(self):
-        tree = ast.parse(Path('main.py').read_text())
-        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'generate_quiz')
+        tree = ast.parse(Path('quiz_generation_service.py').read_text())
+        quiz = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef) and n.name == 'prepare_quiz')
         helper = next(n for n in quiz.body if isinstance(n, ast.FunctionDef) and n.name == 'log_quiz_phase')
         # Execute the actual helper in its closure, without the generation route.
         wrapper = ast.parse('def make():\n    quiz_checkpoint = 10.0\n    quiz_monotonic_start = 10.0\n').body[0]
